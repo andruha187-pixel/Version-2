@@ -11,7 +11,10 @@
 И сторона реальных ставок (🎯): обе, только UP или только DOWN — тестовые идут по обеим.
 
 ➕ Докупка на откате: вкл/выкл, 🧪 тест / 🔴 реально (независимо от основной
-стратегии), уровни цены и сумма на уровень.
+стратегии), уровни цены и сумма на уровень — фиксированная $ или % от банка.
+
+У монеты может быть своё правило входа (📏: до страйка в % и в ATR) и своя
+докупка (вкл/выкл, 🧪/🔴, уровни, сумма) — чего не задано, берётся общее.
 """
 from __future__ import annotations
 import json
@@ -108,6 +111,89 @@ def _addon_usd(v) -> float:
     return round(min(ADDON_USD_LIMITS[1], max(ADDON_USD_LIMITS[0], float(v))), 2)
 
 
+ADDON_MODES = ("usd", "pct")       # на уровень: фиксированная $ / % от банка
+
+
+def _addon_mode(v) -> str:
+    v = str(v).strip().lower()
+    if v not in ADDON_MODES:
+        raise ValueError(f"режим суммы докупки: {v}")
+    return v
+
+
+def _pct(v) -> float:
+    return round(min(PCT_LIMITS[1], max(PCT_LIMITS[0], float(v))), 2)
+
+
+DIST_LIMITS = (0.0, 5.0)           # до страйка, % (0 — без условия)
+ATR_LIMITS = (0.0, 20.0)           # до страйка, ATR (0 — без условия)
+
+
+RULE_KEYS = ("dist", "atr", "dist_UP", "atr_UP", "dist_DOWN", "atr_DOWN")
+
+
+def _rules_json(v) -> str:
+    """Своё правило монеты: {"btc": {"dist": 0.12, "dist_DOWN": 0.15}, "sol": {"atr": 2.5}} — до страйка в % и в
+    ATR: для обеих сторон (dist, atr) и отдельно для UP / DOWN (dist_UP, atr_DOWN, …); поля нет — дальше по цепочке:
+    сторона → монета → общее из ⚙️."""
+    raw = json.loads(v) if isinstance(v, str) else dict(v or {})
+    out = {}
+    for asset, cfg in (raw or {}).items():
+        if not isinstance(cfg, dict):
+            continue
+        c = {}
+        for key, (lo, hi) in ((k, DIST_LIMITS if k.startswith("dist") else ATR_LIMITS) for k in RULE_KEYS):
+            if cfg.get(key) is None:
+                continue
+            try:
+                c[key] = round(min(hi, max(lo, float(cfg[key]))), 4)
+            except (TypeError, ValueError):
+                continue
+        if c:
+            out[str(asset).lower()] = c
+    return json.dumps(out, sort_keys=True)
+
+
+def _coin_addons_json(v) -> str:
+    """Своя докупка монеты: {"btc": {"on": false}, "sol": {"levels": "0.95,0.93", "mode": "pct", "pct": 1.0}} —
+    вкл/выкл (on), 🔴 реально (live), уровни, сумма на уровень ($ — usd или % банка — pct, mode — что из них);
+    поля нет — как в общей докупке."""
+    raw = json.loads(v) if isinstance(v, str) else dict(v or {})
+    out = {}
+    for asset, cfg in (raw or {}).items():
+        if not isinstance(cfg, dict):
+            continue
+        c = {}
+        for key in ("on", "live"):
+            if cfg.get(key) is not None:
+                c[key] = cfg[key] if isinstance(cfg[key], bool) else _bool(cfg[key])
+        if cfg.get("levels") is not None:
+            try:
+                c["levels"] = _levels_csv(cfg["levels"])
+            except ValueError:
+                pass
+        if str(cfg.get("mode")) in ADDON_MODES:
+            c["mode"] = str(cfg["mode"])
+        for key, fn in (("usd", _addon_usd), ("pct", _pct)):
+            if cfg.get(key) is not None:
+                try:
+                    c[key] = fn(cfg[key])
+                except (TypeError, ValueError):
+                    pass
+        if c:
+            out[str(asset).lower()] = c
+    return json.dumps(out, sort_keys=True)
+
+
+# 🎛 Пресет монет — по архиву 21.10–13.11 (вход 3:30–3:20 по 0.96–0.97): что у монет своё по умолчанию.
+# Ставится один раз на версию пресета (late_preset_v): в новой базе — сразу, в работающей — только тем монетам
+# и полям, где своё ещё не задано. Потом всё меняется кнопками и больше не трогается.
+PRESET_VERSION = 1
+PRESET_COIN_RULES = {"btc": {"dist_DOWN": 0.15}, "sol": {"atr": 2.5}, "xrp": {"dist": 0.12}}
+PRESET_COIN_SIDES = {"doge": "UP", "bnb": "UP"}
+PRESET_NOTE = {"text": ""}          # что поставили при этом старте — для сообщения о запуске
+
+
 def _default_levels() -> str:
     try:
         return _levels_csv(settings.LATE_ADDON_LEVELS)
@@ -123,6 +209,34 @@ def _price(v) -> float:
     return round(min(PRICE_LIMITS[1], max(PRICE_LIMITS[0], float(v))), 2)
 
 
+WINDOW15_LIMITS = (5, 895)          # окно входа 15m — секунд до конца 15-минутного окна
+HOT_ATR_LIMITS = (0.0, 10.0)        # 🌪 ATR сейчас / 15 мин назад (0 — выключено)
+HOT_MOVE_LIMITS = (0.0, 5.0)        # 🌪 ход за 10 мин в сторону ставки, % (0 — выключено)
+
+
+def _hotx(v) -> float:
+    return round(min(HOT_ATR_LIMITS[1], max(HOT_ATR_LIMITS[0], float(v))), 2)
+
+
+def _hotm(v) -> float:
+    return round(min(HOT_MOVE_LIMITS[1], max(HOT_MOVE_LIMITS[0], float(v))), 3)
+
+
+def _sec15(v) -> int:
+    return int(min(WINDOW15_LIMITS[1], max(WINDOW15_LIMITS[0], int(float(v)))))
+
+
+def _stake(v) -> float:
+    return round(min(STAKE_LIMITS[1], max(STAKE_LIMITS[0], float(v))), 2)
+
+
+def _default_levels15() -> str:
+    try:
+        return _levels_csv(settings.LATE15_ADDON_LEVELS)
+    except ValueError:
+        return ADDON_DEFAULT_LEVELS
+
+
 _DEFAULTS = {
     "dry_run": settings.DRY_RUN,
     "late_coins_on": _coins_csv(settings.LATE_COINS),
@@ -136,6 +250,9 @@ _DEFAULTS = {
     "late_min_atr": max(0.0, settings.LATE_MIN_ATR),
     "late_stake": min(STAKE_LIMITS[1], max(STAKE_LIMITS[0], settings.LATE_STAKE_USDC)),
     "late_stop": max(0.0, settings.LATE_STOP_USDC),
+    # 🌪 резкий рынок: ATR × за 15 мин и ход за 10 мин, % (0 — выключено)
+    "late_hot_atr_x": _hotx(settings.LATE_HOT_ATR_X),
+    "late_hot_move_pct": _hotm(settings.LATE_HOT_MOVE_PCT),
     # с какого момента действует нынешнее правило (итоги «по нынешнему правилу» — с него)
     "late_rule_since": 0,
     # своя ставка у монеты: фиксированная $ или % от банка (нет записи — общая ставка late_stake)
@@ -145,12 +262,40 @@ _DEFAULTS = {
     # свой банк монеты: сумма и с какого момента считаем её реальные ставки (нет записи — общий банк)
     "late_coin_banks": "{}",
     # сторона реальных ставок монеты: "UP" / "DOWN" (нет записи — обе); тестовые — всегда обе
-    "late_coin_sides": "{}",
+    "late_coin_sides": _sides_json(PRESET_COIN_SIDES) if settings.LATE_COIN_PRESET else "{}",
     # ➕ докупка на откате: вкл/выкл, 🔴 реально (иначе только тест), уровни цены, $ на уровень
     "late_addon_on": settings.LATE_ADDON_ON,
     "late_addon_live": settings.LATE_ADDON_LIVE,
     "late_addon_levels": _default_levels(),
     "late_addon_usd": _addon_usd(settings.LATE_ADDON_USDC),
+    # сумма на уровень: "usd" — late_addon_usd, "pct" — late_addon_pct % от банка (как у ставки монеты)
+    "late_addon_mode": "pct" if settings.LATE_ADDON_PCT > 0 else "usd",
+    "late_addon_pct": _pct(settings.LATE_ADDON_PCT if settings.LATE_ADDON_PCT > 0 else 1.0),
+    # своё правило монеты (до страйка % и ATR; можно отдельно для UP / DOWN) и своя докупка монеты — поля нет —
+    # общее; по умолчанию — пресет монет (LATE_COIN_PRESET)
+    "late_coin_rules": _rules_json(PRESET_COIN_RULES) if settings.LATE_COIN_PRESET else "{}",
+    "late_coin_addons": "{}",
+    # какая версия пресета монет уже поставлена (0 — никакая)
+    "late_preset_v": 0,
+    # ⏱15 запись окон 15m и ставки по ним: вкл/выкл, 🔴 реальные (иначе только тест), окно входа, сумма,
+    # ➕ докупка 15m (вкл/выкл, уровни, $ на уровень; реальная — вместе с реальными ставками 15m)
+    "late15_on": settings.LATE15_ON,
+    "late15_live": settings.LATE15_LIVE,
+    "late15_from_sec": _sec15(max(settings.LATE15_FROM_SEC, settings.LATE15_TO_SEC)),
+    "late15_to_sec": _sec15(min(settings.LATE15_FROM_SEC, settings.LATE15_TO_SEC)),
+    "late15_stake": _stake(settings.LATE15_STAKE_USDC),
+    # сумма входа 15m: "usd" — late15_stake, "pct" — late15_stake_pct % от банка
+    "late15_stake_mode": "pct" if settings.LATE15_STAKE_PCT > 0 else "usd",
+    "late15_stake_pct": _pct(settings.LATE15_STAKE_PCT if settings.LATE15_STAKE_PCT > 0 else 1.0),
+    "late15_addon_on": settings.LATE15_ADDON_ON,
+    "late15_addon_levels": _default_levels15(),
+    "late15_addon_usd": _addon_usd(settings.LATE15_ADDON_USDC),
+    # сумма на уровень докупки 15m: "usd" — late15_addon_usd, "pct" — late15_addon_pct % от банка
+    "late15_addon_mode": "pct" if settings.LATE15_ADDON_PCT > 0 else "usd",
+    "late15_addon_pct": _pct(settings.LATE15_ADDON_PCT if settings.LATE15_ADDON_PCT > 0 else 0.5),
+    # 🌪 резкий рынок 15m: ATR × за 15 мин и ход за 10 мин, % — от момента входа (0 — выключено)
+    "late15_hot_atr_x": _hotx(settings.LATE15_HOT_ATR_X),
+    "late15_hot_move_pct": _hotm(settings.LATE15_HOT_MOVE_PCT),
 }
 
 _CASTERS = {
@@ -166,6 +311,8 @@ _CASTERS = {
     "late_min_atr": lambda v: max(0.0, float(v)),
     "late_stake": lambda v: min(STAKE_LIMITS[1], max(STAKE_LIMITS[0], float(v))),
     "late_stop": lambda v: max(0.0, float(v)),
+    "late_hot_atr_x": _hotx,
+    "late_hot_move_pct": _hotm,
     "late_rule_since": lambda v: int(float(v)),
     "late_coin_stakes": _stakes_json,
     "late_bank_manual": lambda v: min(BANK_LIMITS[1], max(BANK_LIMITS[0], float(v))),
@@ -175,19 +322,67 @@ _CASTERS = {
     "late_addon_live": _bool,
     "late_addon_levels": _levels_csv,
     "late_addon_usd": _addon_usd,
+    "late_addon_mode": _addon_mode,
+    "late_addon_pct": _pct,
+    "late_coin_rules": _rules_json,
+    "late_coin_addons": _coin_addons_json,
+    "late_preset_v": lambda v: int(float(v)),
+    "late15_on": _bool,
+    "late15_live": _bool,
+    "late15_from_sec": _sec15,
+    "late15_to_sec": _sec15,
+    "late15_stake": _stake,
+    "late15_stake_mode": _addon_mode,
+    "late15_stake_pct": _pct,
+    "late15_addon_on": _bool,
+    "late15_addon_levels": _levels_csv,
+    "late15_addon_usd": _addon_usd,
+    "late15_addon_mode": _addon_mode,
+    "late15_addon_pct": _pct,
+    "late15_hot_atr_x": _hotx,
+    "late15_hot_move_pct": _hotm,
 }
 
 _state: dict = dict(_DEFAULTS)
 
 
 def init_from_db() -> None:
-    """Вызывать один раз при старте, после storage.init_db()."""
+    """Вызывать один раз при старте, после storage.init_db(). Заодно — пресет монет, если он ещё не стоял."""
     for key, raw in storage.get_all_settings().items():
         if key in _CASTERS:
             try:
                 _state[key] = _CASTERS[key](raw)
             except (TypeError, ValueError):
                 pass
+    PRESET_NOTE["text"] = apply_coin_preset()
+
+
+def apply_coin_preset() -> str:
+    """🎛 Пресет монет (один раз на версию): своё правило и сторона — только там, где у монеты своё ещё не задано.
+    Возвращает, что поставили («BTC ⬇️ DOWN ≥0.15%; …»), или "" — ничего (уже стоял / выключен)."""
+    if not settings.LATE_COIN_PRESET or int(_state.get("late_preset_v") or 0) >= PRESET_VERSION:
+        return ""
+    rules = coin_rules()
+    for asset, cfg in PRESET_COIN_RULES.items():
+        cur = dict(rules.get(asset) or {})
+        rules[asset] = {**cfg, **cur}                      # своё монеты важнее пресета
+    set("late_coin_rules", _rules_json(rules))
+    sides = coin_sides()
+    for asset, side in PRESET_COIN_SIDES.items():
+        sides.setdefault(asset, side)
+    set("late_coin_sides", _sides_json(sides))
+    set("late_preset_v", PRESET_VERSION)
+    # что из пресета теперь действует (там, где у монеты было своё другое, — не пишем)
+    done = []
+    rules = coin_rules()
+    for asset, cfg in PRESET_COIN_RULES.items():
+        for k, v in cfg.items():
+            if abs(float((rules.get(asset) or {}).get(k, -1)) - v) < 1e-9:
+                side = {"_UP": "⬆️ UP ", "_DOWN": "⬇️ DOWN "}.get(k[k.find("_"):] if "_" in k else "", "")
+                done.append(f"{asset.upper()} {side}" + (f"≥{v:g}%" if k.startswith("dist") else f"≥{v:g} ATR"))
+    sides = coin_sides()
+    done += [f"{a.upper()} реальные только {s}" for a, s in PRESET_COIN_SIDES.items() if sides.get(a) == s]
+    return "; ".join(done)
 
 
 def get(key: str):
@@ -319,3 +514,70 @@ def addon_levels() -> list[float]:
 def set_addon_levels(levels) -> None:
     """Список цен (или строка «0.95,0.94»); ValueError — ни одного годного уровня."""
     set("late_addon_levels", _levels_csv(levels))
+
+
+# --- 📏 Своё правило монеты: до страйка в % (dist) и в ATR (atr); поля нет — общее ---
+
+def coin_rules() -> dict:
+    try:
+        return json.loads(str(_state.get("late_coin_rules") or "{}"))
+    except ValueError:
+        return {}
+
+
+def coin_rule(asset: str) -> dict:
+    return dict(coin_rules().get(asset.lower()) or {})
+
+
+def set_coin_rule(asset: str, key: str, value: float | None) -> None:
+    """key "dist" / "atr" (обе стороны) или "dist_UP" / "atr_DOWN" … (одна сторона); value None — снова по цепочке
+    (сторона → монета → общее)."""
+    rules = coin_rules()
+    cfg = dict(rules.get(asset.lower()) or {})
+    if value is None:
+        cfg.pop(key, None)
+    else:
+        cfg[key] = float(value)
+    if cfg:
+        rules[asset.lower()] = cfg
+    else:
+        rules.pop(asset.lower(), None)
+    set("late_coin_rules", _rules_json(rules))
+
+
+# --- ➕ Своя докупка монеты: on / live / levels / mode / usd / pct; поля нет — как в общей ---
+
+def coin_addons() -> dict:
+    try:
+        return json.loads(str(_state.get("late_coin_addons") or "{}"))
+    except ValueError:
+        return {}
+
+
+def coin_addon(asset: str) -> dict:
+    return dict(coin_addons().get(asset.lower()) or {})
+
+
+def set_coin_addon(asset: str, **fields) -> None:
+    """Поля своей докупки монеты: on=, live=, levels= (список или «0.95,0.94»), mode= ("usd"/"pct"), usd=, pct=.
+    Значение None — поле снова общее. Уровни без единого годного — ValueError."""
+    addons = coin_addons()
+    cfg = dict(addons.get(asset.lower()) or {})
+    for key, value in fields.items():
+        if value is None:
+            cfg.pop(key, None)
+        elif key == "levels":
+            cfg[key] = _levels_csv(value)
+        else:
+            cfg[key] = value
+    if cfg:
+        addons[asset.lower()] = cfg
+    else:
+        addons.pop(asset.lower(), None)
+    set("late_coin_addons", _coin_addons_json(addons))
+
+
+def clear_coin_addon(asset: str) -> None:
+    addons = coin_addons()
+    addons.pop(asset.lower(), None)
+    set("late_coin_addons", _coin_addons_json(addons))
