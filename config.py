@@ -14,14 +14,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 DATA_DIR = os.path.dirname(os.getenv("DB_PATH", "data/bot.db")) or "data"
 DB_FILE = os.path.join(DATA_DIR, "copybot.db")
 OUT_DIR = os.path.join(DATA_DIR, "copybot_files")
-SEED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed", "base.json.gz")
+_ROOT = os.path.dirname(os.path.abspath(__file__))
+# Начальная база специалистов: файл base.dat рядом с config.py (или, как в 1.0.0, seed/base.json.gz)
+_SEEDS = [os.path.join(_ROOT, *x) for x in (("base.dat",), ("seed", "base.json.gz"), ("src", "base.dat"))]
+SEED_FILE = next((x for x in _SEEDS if os.path.exists(x)), _SEEDS[0])
 TZ = os.getenv("TZ_NAME", "Europe/Minsk")
 
 HOUR = 3600
