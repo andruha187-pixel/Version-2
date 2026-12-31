@@ -1,574 +1,231 @@
 """
-SQLite-хранилище: окна 5m-рынков с путём цены (late_windows), ставки (late_trades),
-докупки на откате (late_addons) и настройки из Telegram (bot_settings); ⏱15 — окна 15m
-(late15_windows) и тестовые ставки по ним (late15_trades), отдельно от 5m. Внешней БД не нужно.
+База копи-бота (SQLite, файл copybot.db):
+  settings  — настройки из Telegram; changes — когда их меняли;
+  wstats    — база специалистов: кошелёк × раздел — сколько закрытых событий (n), сумма (s1) и сумма квадратов (s2) запаса на
+              событие при цене «их + 3 цента» с комиссией; для показа — ставок, верных, сумма цен, прибыль, последняя ставка;
+  done_ev   — закрытые события, которые в wstats уже учтены;
+  watch     — за кем следим: since — с какого момента, until — когда выбыл (пусто — в списке сейчас);
+  wstate    — докуда прочитаны сделки кошелька; base_ts — когда запомнили, что у него уже куплено;
+  events, markets — события и рынки наших разделов;
+  cum       — сколько специалист набрал в исходе; sig_ts, p0 — когда набралось $20 и по какой средней цене;
+  recent    — сделки последних двух часов, чтобы не посчитать одну и ту же дважды;
+  signals   — каждая новая ставка специалиста и что с ней сделал бот (wait — ждём цену, bought — купили, skip — почему нет);
+  path      — лучшая цена в стакане через 0, 1, 5 … 720 минут после сигнала;
+  bets      — виртуальные ставки; mark — сколько доля стоит сейчас; src_sold_* — когда и почём специалист сам вышел;
+  daily     — здоровье по дням: проверок, ошибок, запросов.
 """
 from __future__ import annotations
+import gzip
+import json
+import logging
 import os
 import sqlite3
 import time
 from contextlib import contextmanager
 
-from config import settings
+import config
+
+log = logging.getLogger("storage")
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS bot_settings (
-    key TEXT PRIMARY KEY,
-    value TEXT
-);
-
--- 🔁 Окно 5m-рынка (по всем монетам, даже выключенным): страйк (цена Chainlink на
--- старте), путь [[секунд до конца, ask UP, ask DOWN, цена Chainlink, ATR], …] и исход:
--- ранний (стакан в последние секунды / Chainlink) и официальный.
-CREATE TABLE IF NOT EXISTS late_windows (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    asset TEXT NOT NULL,
-    start_ts INTEGER NOT NULL,
-    slug TEXT,
-    strike REAL,
-    path TEXT,
-    cl_end REAL,
-    early_outcome TEXT,
-    outcome TEXT,
-    UNIQUE(asset, start_ts)
-);
-CREATE INDEX IF NOT EXISTS idx_late_windows_start ON late_windows(start_ts);
-
--- ⏱ Ставки: тестовые (dry_run=1) и реальные (dry_run=0) — по одной на окно. Реальная, которая так и
--- не исполнилась за окно входа, — строка со status SKIP_NOFILL и причиной в note (в итоги не идёт).
-CREATE TABLE IF NOT EXISTS late_trades (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts INTEGER NOT NULL,
-    asset TEXT,
-    start_ts INTEGER,
-    slug TEXT,
-    side TEXT,
-    token_id TEXT,
-    t_left REAL,
-    price_now REAL,
-    strike REAL,
-    dist_pct REAL,
-    dist_atr REAL,
-    atr REAL,
-    ask REAL,
-    price REAL,
-    size_usdc REAL,
-    shares REAL,
-    fee_usdc REAL,
-    dry_run INTEGER,
-    status TEXT,
-    order_id TEXT,
-    outcome TEXT,
-    pnl_usdc REAL,
-    settled_ts INTEGER,
-    rule TEXT,
-    note TEXT,
-    UNIQUE(asset, start_ts, dry_run)
-);
-CREATE INDEX IF NOT EXISTS idx_late_trades_ts ON late_trades(ts);
-
--- ➕ Докупка на откате: после основной ставки цена нашей стороны опустилась до уровня — покупка не дороже
--- него. Тестовые (dry_run=1, по стакану) и реальные (dry_run=0); каждый уровень — раз за окно. Реальная,
--- что не исполнилась, — строка со status SKIP_… и причиной в note (в итоги не идёт).
-CREATE TABLE IF NOT EXISTS late_addons (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts INTEGER NOT NULL,
-    asset TEXT,
-    start_ts INTEGER,
-    slug TEXT,
-    side TEXT,
-    token_id TEXT,
-    level REAL,
-    entry_ask REAL,
-    t_left REAL,
-    ask REAL,
-    price REAL,
-    size_usdc REAL,
-    shares REAL,
-    fee_usdc REAL,
-    dry_run INTEGER,
-    status TEXT,
-    order_id TEXT,
-    outcome TEXT,
-    pnl_usdc REAL,
-    settled_ts INTEGER,
-    rule TEXT,
-    note TEXT,
-    UNIQUE(asset, start_ts, level, dry_run)
-);
-CREATE INDEX IF NOT EXISTS idx_late_addons_ts ON late_addons(ts);
-CREATE INDEX IF NOT EXISTS idx_late_addons_win ON late_addons(asset, start_ts);
-
--- ⏱15 Окна 15m-рынков (только запись — для подбора правила 15m): те же поля, что у late_windows.
-CREATE TABLE IF NOT EXISTS late15_windows (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    asset TEXT NOT NULL,
-    start_ts INTEGER NOT NULL,
-    slug TEXT,
-    strike REAL,
-    path TEXT,
-    cl_end REAL,
-    early_outcome TEXT,
-    outcome TEXT,
-    UNIQUE(asset, start_ts)
-);
-CREATE INDEX IF NOT EXISTS idx_late15_windows_start ON late15_windows(start_ts);
-
--- ⏱15 Ставки по 15m-окнам — тестовые (dry_run=1) и реальные (dry_run=0): те же поля, что у late_trades.
-CREATE TABLE IF NOT EXISTS late15_trades (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts INTEGER NOT NULL,
-    asset TEXT,
-    start_ts INTEGER,
-    slug TEXT,
-    side TEXT,
-    token_id TEXT,
-    t_left REAL,
-    price_now REAL,
-    strike REAL,
-    dist_pct REAL,
-    dist_atr REAL,
-    atr REAL,
-    ask REAL,
-    price REAL,
-    size_usdc REAL,
-    shares REAL,
-    fee_usdc REAL,
-    dry_run INTEGER,
-    status TEXT,
-    order_id TEXT,
-    outcome TEXT,
-    pnl_usdc REAL,
-    settled_ts INTEGER,
-    rule TEXT,
-    note TEXT,
-    UNIQUE(asset, start_ts, dry_run)
-);
-CREATE INDEX IF NOT EXISTS idx_late15_trades_ts ON late15_trades(ts);
-
--- ⏱15 ➕ Докупки 15m на откате: те же поля, что у late_addons (уровень 0 / ARMED — окно, где докупка ждала).
-CREATE TABLE IF NOT EXISTS late15_addons (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts INTEGER NOT NULL,
-    asset TEXT,
-    start_ts INTEGER,
-    slug TEXT,
-    side TEXT,
-    token_id TEXT,
-    level REAL,
-    entry_ask REAL,
-    t_left REAL,
-    ask REAL,
-    price REAL,
-    size_usdc REAL,
-    shares REAL,
-    fee_usdc REAL,
-    dry_run INTEGER,
-    status TEXT,
-    order_id TEXT,
-    outcome TEXT,
-    pnl_usdc REAL,
-    settled_ts INTEGER,
-    rule TEXT,
-    note TEXT,
-    UNIQUE(asset, start_ts, level, dry_run)
-);
-CREATE INDEX IF NOT EXISTS idx_late15_addons_ts ON late15_addons(ts);
-CREATE INDEX IF NOT EXISTS idx_late15_addons_win ON late15_addons(asset, start_ts);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS changes(ts INTEGER, k TEXT, v TEXT);
+CREATE TABLE IF NOT EXISTS wstats(w TEXT, sec TEXT, n INTEGER, s1 REAL, s2 REAL, nb INTEGER, wins REAL, sp REAL, pnl REAL,
+    last INTEGER, PRIMARY KEY(w, sec)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS names(w TEXT PRIMARY KEY, name TEXT) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS done_ev(eid INTEGER PRIMARY KEY, ts INTEGER);
+CREATE TABLE IF NOT EXISTS watch(w TEXT, sec TEXT, since INTEGER, until INTEGER, n INTEGER, m REAL, t REAL,
+    PRIMARY KEY(w, sec)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS wstate(w TEXT PRIMARY KEY, base_ts INTEGER, last_poll INTEGER, last_trade INTEGER) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS events(eid INTEGER PRIMARY KEY, slug TEXT UNIQUE, title TEXT, sec TEXT, added INTEGER, closed INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS markets(cond TEXT PRIMARY KEY, eid INTEGER, q TEXT, g TEXT, t0 TEXT, t1 TEXT, o0 TEXT, o1 TEXT,
+    end TEXT, fee REAL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS i_mk_eid ON markets(eid);
+CREATE TABLE IF NOT EXISTS cum(w TEXT, cond TEXT, side INTEGER, cost REAL, sh REAL, sold REAL DEFAULT 0, sig_ts INTEGER, p0 REAL,
+    PRIMARY KEY(w, cond, side)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS i_cum_cond ON cum(cond);
+CREATE TABLE IF NOT EXISTS recent(w TEXT, k TEXT, n INTEGER, ts INTEGER, PRIMARY KEY(w, k)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS signals(id INTEGER PRIMARY KEY, ts INTEGER, seen INTEGER, w TEXT, sec TEXT, eid INTEGER, cond TEXT,
+    side INTEGER, p0 REAL, usd REAL, status TEXT, reason TEXT, expires INTEGER, done_ts INTEGER, bid REAL, ask REAL, best REAL,
+    UNIQUE(w, cond, side));
+CREATE INDEX IF NOT EXISTS i_sig_status ON signals(status);
+CREATE TABLE IF NOT EXISTS path(sig INTEGER, off INTEGER, bid REAL, ask REAL, dep REAL, PRIMARY KEY(sig, off)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS bets(id INTEGER PRIMARY KEY, sig INTEGER, ts INTEGER, w TEXT, sec TEXT, eid INTEGER, cond TEXT, side INTEGER,
+    slug TEXT, title TEXT, item TEXT, outcome TEXT, p0 REAL, ask REAL, price REAL, shares REAL, cost REAL, fee REAL, stake REAL,
+    status TEXT, payout REAL, pnl REAL, closed_ts INTEGER, mark REAL, mark_ts INTEGER, src_sold_ts INTEGER, src_sold_p REAL,
+    big TEXT, UNIQUE(cond, side));
+CREATE INDEX IF NOT EXISTS i_bets_status ON bets(status);
+CREATE TABLE IF NOT EXISTS daily(day TEXT PRIMARY KEY, polls INTEGER DEFAULT 0, slow REAL DEFAULT 0, errors INTEGER DEFAULT 0,
+    reqs INTEGER DEFAULT 0, trades INTEGER DEFAULT 0, gap INTEGER DEFAULT 0) WITHOUT ROWID;
 """
 
+_db: sqlite3.Connection | None = None
+WAS_NEW = False                  # база создана только что (первый запуск или нет постоянного диска)
+
+
+def init(path: str | None = None, seed: str | None = None) -> None:
+    global _db, WAS_NEW
+    path = path or config.DB_FILE
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    WAS_NEW = not os.path.exists(path)
+    _db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=30)
+    _db.row_factory = sqlite3.Row
+    _db.execute("PRAGMA journal_mode=WAL")
+    _db.execute("PRAGMA synchronous=NORMAL")
+    _db.executescript(_SCHEMA)
+    if not one("SELECT 1 FROM wstats LIMIT 1"):
+        load_seed(seed or config.SEED_FILE)
+
+
+def close() -> None:
+    global _db
+    if _db is not None:
+        _db.close()
+        _db = None
+
+
+def load_seed(path: str) -> None:
+    """Начальная база специалистов: посчитана на всех сделках с марта по 31 декабря 2026."""
+    with gzip.open(path, "rb") as f:
+        d = json.loads(f.read())
+    with tx():
+        for sec, rows in d["wallets"].items():
+            _db.executemany("INSERT OR REPLACE INTO wstats VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            [(w, sec, n, s1, s2, nb, wins, sp, pnl, last) for w, _nm, n, s1, s2, nb, wins, sp, pnl, last in rows])
+            _db.executemany("INSERT OR IGNORE INTO names VALUES(?,?)", [(r[0], r[1]) for r in rows if r[1]])
+        for ids in d["events"].values():
+            _db.executemany("INSERT OR IGNORE INTO done_ev VALUES(?,?)", [(i, d["made"]) for i in ids])
+        put("base_made", d["made"])
+        put("base_done", d["made"])
+    log.info("База специалистов загружена: %d строк", one("SELECT count(*) c FROM wstats")["c"])
+
+
+# ------------------------------------------------------------ общие запросы ---
 
 @contextmanager
-def _conn():
-    os.makedirs(os.path.dirname(settings.DB_PATH) or ".", exist_ok=True)
-    conn = sqlite3.connect(settings.DB_PATH)
+def tx():
+    """Пачка записей одной транзакцией."""
+    if _db.in_transaction:
+        yield
+        return
+    _db.execute("BEGIN IMMEDIATE")
     try:
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
+        yield
+    except BaseException:
+        _db.execute("ROLLBACK")
+        raise
+    _db.execute("COMMIT")
 
 
-# True, если при этом запуске файла базы ещё не было (создана с нуля). При
-# каждом деплое без постоянного тома на /app/data так и будет.
-DB_WAS_NEW = False
+def run(sql: str, args=()) -> sqlite3.Cursor:
+    return _db.execute(sql, args)
 
 
-def init_db():
-    global DB_WAS_NEW
-    DB_WAS_NEW = not os.path.exists(settings.DB_PATH)
-    with _conn() as conn:
-        conn.executescript(_SCHEMA)
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(late_trades)").fetchall()}
-        if "note" not in cols:                                    # база прошлой версии
-            conn.execute("ALTER TABLE late_trades ADD COLUMN note TEXT")
+def many(sql: str, rows) -> None:
+    with tx():
+        _db.executemany(sql, rows)
 
 
-def get_all_settings() -> dict[str, str]:
-    with _conn() as conn:
-        return {k: v for k, v in conn.execute("SELECT key, value FROM bot_settings").fetchall()}
+def all_(sql: str, args=()) -> list:
+    return _db.execute(sql, args).fetchall()
 
 
-def get_setting(key: str) -> str | None:
-    with _conn() as conn:
-        row = conn.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
-    return row[0] if row else None
+def one(sql: str, args=()):
+    return _db.execute(sql, args).fetchone()
 
 
-def set_setting(key: str, value) -> None:
-    with _conn() as conn:
-        conn.execute("INSERT INTO bot_settings (key, value) VALUES (?, ?) "
-                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
+# --------------------------------------------------------------- настройки ---
 
+def put(k: str, v) -> None:
+    if k in config.DEFAULTS:
+        _db.execute("INSERT INTO changes VALUES(?,?,?)", (int(time.time()), k, json.dumps(v, ensure_ascii=False)))
+    _db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v, ensure_ascii=False)))
 
-# --------------------------------------------------------------- окна ----
 
-WINDOW_COLUMNS = ["id", "asset", "start_ts", "slug", "strike", "path", "cl_end", "early_outcome", "outcome"]
-_WINDOW_FIELDS = set(WINDOW_COLUMNS) - {"id", "asset", "start_ts"}
+def get(k: str, default=None):
+    r = one("SELECT v FROM settings WHERE k=?", (k,))
+    if r is None:
+        return config.DEFAULTS.get(k, default) if default is None else default
+    try:
+        return json.loads(r["v"])
+    except ValueError:
+        return config.DEFAULTS.get(k, default)
 
 
-def window_upsert(asset: str, start_ts: int, **fields) -> None:
-    bad = set(fields) - _WINDOW_FIELDS
-    if bad:
-        raise ValueError(f"неизвестные поля: {bad}")
-    with _conn() as conn:
-        conn.execute("INSERT OR IGNORE INTO late_windows (asset, start_ts) VALUES (?, ?)", (asset, int(start_ts)))
-        if fields:
-            cols = sorted(fields)
-            conn.execute(f"UPDATE late_windows SET {', '.join(f'{c} = ?' for c in cols)} "
-                         "WHERE asset = ? AND start_ts = ?", [fields[c] for c in cols] + [asset, int(start_ts)])
+# ---------------------------------------------------------- события и рынки ---
 
+def add_event(e: dict, sec: str) -> int:
+    """Запомнить событие раздела и его рынки. Возвращает число новых рынков."""
+    eid = int(e["id"])
+    n = 0
+    with tx():
+        run("INSERT INTO events(eid,slug,title,sec,added) VALUES(?,?,?,?,?) ON CONFLICT(eid) DO UPDATE SET slug=excluded.slug, "
+            "title=excluded.title, sec=excluded.sec", (eid, e.get("slug") or str(eid), e.get("title") or "", sec, int(time.time())))
+        for m in e.get("markets") or []:
+            r = parse_market(m)
+            if r is None:
+                continue
+            c = run("INSERT INTO markets(cond,eid,q,g,t0,t1,o0,o1,end,fee) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cond) DO UPDATE SET "
+                    "eid=excluded.eid, fee=excluded.fee, end=excluded.end", (r["cond"], eid, r["q"], r["g"], r["t0"], r["t1"], r["o0"], r["o1"], r["end"], r["fee"]))
+            n += c.rowcount
+    return n
 
-def window_rows(since_ts: int = 0, with_path: bool = False) -> list[dict]:
-    cols = [c for c in WINDOW_COLUMNS if with_path or c != "path"]
-    with _conn() as conn:
-        rows = conn.execute(f"SELECT {', '.join(cols)} FROM late_windows WHERE start_ts >= ? "
-                            "ORDER BY asset, start_ts", (since_ts,)).fetchall()
-    return [dict(zip(cols, r)) for r in rows]
 
+def parse_market(m: dict) -> dict | None:
+    try:
+        tk = json.loads(m.get("clobTokenIds") or "[]")
+        oc = json.loads(m.get("outcomes") or "[]")
+    except (TypeError, ValueError):
+        return None
+    if len(tk) != 2 or len(oc) != 2 or not m.get("conditionId"):
+        return None
+    fs = m.get("feeSchedule") or {}
+    return dict(cond=m["conditionId"], q=m.get("question") or "", g=m.get("groupItemTitle") or "", t0=tk[0], t1=tk[1], o0=str(oc[0]),
+                o1=str(oc[1]), end=m.get("endDate") or "", fee=float(fs.get("rate") or 0))
 
-def window_outcome(asset: str, start_ts: int) -> str | None:
-    with _conn() as conn:
-        row = conn.execute("SELECT outcome FROM late_windows WHERE asset = ? AND start_ts = ?",
-                           (asset, int(start_ts))).fetchone()
-    return row[0] if row and row[0] else None
 
+def result_of(m: dict) -> float | None:
+    """Чем кончился рынок: 1 — выиграл первый исход, 0 — второй, 0.5 — поровну, None — ещё не решён."""
+    if not m.get("closed"):
+        return None
+    try:
+        p = [float(x) for x in json.loads(m.get("outcomePrices") or "[]")]
+    except (TypeError, ValueError):
+        return None
+    if len(p) != 2 or abs(p[0] + p[1] - 1) > .01:
+        return None
+    return p[0] if p[0] in (0.0, .5, 1.0) else None
 
-def windows_unresolved(ended_before: int, since_ts: int, limit: int = 30) -> list[tuple[str, int, str]]:
-    """Окна без официального исхода, закончившиеся раньше ended_before: (монета, старт, слаг)."""
-    with _conn() as conn:
-        return conn.execute(
-            "SELECT asset, start_ts, slug FROM late_windows WHERE outcome IS NULL AND slug IS NOT NULL "
-            "AND start_ts >= ? AND start_ts + 300 < ? ORDER BY start_ts DESC LIMIT ?",
-            (since_ts, ended_before, limit)).fetchall()
 
+def market(cond: str):
+    return one("SELECT m.*, e.slug, e.title, e.sec FROM markets m JOIN events e USING(eid) WHERE m.cond=?", (cond,))
 
-def windows_trim(before_ts: int) -> int:
-    """Стереть путь у окон старше before_ts (страйк и исходы остаются)."""
-    with _conn() as conn:
-        return conn.execute("UPDATE late_windows SET path = NULL WHERE start_ts < ? AND path IS NOT NULL",
-                            (int(before_ts),)).rowcount
 
+def name_of(w: str) -> str:
+    r = one("SELECT name FROM names WHERE w=?", (w,))
+    return nice_name(r["name"] if r else "", w)
 
-def windows_export(since_ts: int, until_ts: int | None = None) -> list[tuple]:
-    """Окна с since_ts (и до until_ts, не включая) — для отчётов."""
-    q = f"SELECT {', '.join(WINDOW_COLUMNS)} FROM late_windows WHERE start_ts >= ?"
-    args: list = [int(since_ts)]
-    if until_ts is not None:
-        q += " AND start_ts < ?"
-        args.append(int(until_ts))
-    with _conn() as conn:
-        return conn.execute(q + " ORDER BY start_ts, asset", args).fetchall()
 
+def nice_name(name: str, w: str) -> str:
+    """Имя кошелька; у кого имени нет (или вместо него адрес) — короткий адрес."""
+    name = (name or "").strip()
+    return f"{w[:6]}…{w[-4:]}" if not name or name.lower().startswith("0x") and len(name) > 10 else name[:22]
 
-def windows_first_ts() -> int | None:
-    with _conn() as conn:
-        row = conn.execute("SELECT MIN(start_ts) FROM late_windows").fetchone()
-    return int(row[0]) if row and row[0] is not None else None
 
+# -------------------------------------------------------------------- здоровье ---
 
-# ------------------------------------------------------------- ставки ----
-
-TRADE_COLUMNS = [
-    "id", "ts", "asset", "start_ts", "slug", "side", "token_id", "t_left", "price_now", "strike", "dist_pct",
-    "dist_atr", "atr", "ask", "price", "size_usdc", "shares", "fee_usdc", "dry_run", "status", "order_id",
-    "outcome", "pnl_usdc", "settled_ts", "rule", "note",
-]
+def day_add(day: str, **kw) -> None:
+    run("INSERT OR IGNORE INTO daily(day) VALUES(?)", (day,))
+    for k, v in kw.items():
+        run(f"UPDATE daily SET {k}=" + (f"max({k},?)" if k in ("slow", "gap") else f"{k}+?") + " WHERE day=?", (v, day))
 
 
-def trade_log(**f) -> int | None:
-    """Записать ставку. None — по этому окну такая ставка уже есть."""
-    cols = [c for c in TRADE_COLUMNS if c in f and c != "id"]
-    with _conn() as conn:
-        cur = conn.execute(f"INSERT OR IGNORE INTO late_trades ({', '.join(cols)}) "
-                           f"VALUES ({', '.join('?' for _ in cols)})", [f[c] for c in cols])
-        return cur.lastrowid if cur.rowcount else None
-
-
-def trade_exists(asset: str, start_ts: int, dry_run: bool | None = None) -> bool:
-    q = "SELECT 1 FROM late_trades WHERE asset = ? AND start_ts = ?"
-    args: list = [asset, int(start_ts)]
-    if dry_run is not None:
-        q += " AND dry_run = ?"
-        args.append(int(bool(dry_run)))
-    with _conn() as conn:
-        return conn.execute(q + " LIMIT 1", args).fetchone() is not None
-
-
-def trade_get(asset: str, start_ts: int, dry_run: bool) -> dict | None:
-    with _conn() as conn:
-        row = conn.execute(f"SELECT {', '.join(TRADE_COLUMNS)} FROM late_trades WHERE asset = ? AND start_ts = ? "
-                           "AND dry_run = ? LIMIT 1", (asset, int(start_ts), int(bool(dry_run)))).fetchone()
-    return dict(zip(TRADE_COLUMNS, row)) if row else None
-
-
-def trades_open(ended_before: int) -> list[dict]:
-    with _conn() as conn:
-        rows = conn.execute(f"SELECT {', '.join(TRADE_COLUMNS)} FROM late_trades WHERE outcome IS NULL "
-                            "AND start_ts + 300 < ? ORDER BY start_ts", (ended_before,)).fetchall()
-    return [dict(zip(TRADE_COLUMNS, r)) for r in rows]
-
-
-def trade_settle(trade_id: int, outcome: str, pnl_usdc: float) -> bool:
-    with _conn() as conn:
-        cur = conn.execute("UPDATE late_trades SET outcome = ?, pnl_usdc = ?, settled_ts = ? "
-                           "WHERE id = ? AND outcome IS NULL", (outcome, pnl_usdc, int(time.time()), trade_id))
-        return cur.rowcount > 0
-
-
-def trades_since(since_ts: int) -> list[dict]:
-    with _conn() as conn:
-        rows = conn.execute(f"SELECT {', '.join(TRADE_COLUMNS)} FROM late_trades WHERE ts >= ? ORDER BY ts",
-                            (since_ts,)).fetchall()
-    return [dict(zip(TRADE_COLUMNS, r)) for r in rows]
-
-
-def trades_export(since_ts: int) -> list[tuple]:
-    with _conn() as conn:
-        return conn.execute(f"SELECT {', '.join(TRADE_COLUMNS)} FROM late_trades WHERE ts >= ? ORDER BY ts",
-                            (since_ts,)).fetchall()
-
-
-def coin_bank_flow(asset: str, since_ts: int) -> tuple[float, float]:
-    """Для своего банка монеты: (закрытый результат её реальных ставок и реальных докупок с since_ts, сколько
-    сейчас стоит в открытых — вместе с комиссией). Тестовые и неисполненные (SKIP_…, $0) не считаются."""
-    pnl = open_ = 0.0
-    with _conn() as conn:
-        for table in ("late_trades", "late_addons"):
-            row = conn.execute(
-                "SELECT COALESCE(SUM(CASE WHEN outcome IS NOT NULL THEN COALESCE(pnl_usdc, 0) END), 0), "
-                "COALESCE(SUM(CASE WHEN outcome IS NULL THEN COALESCE(size_usdc, 0) + COALESCE(fee_usdc, 0) END), 0) "
-                f"FROM {table} WHERE asset = ? AND dry_run = 0 AND ts >= ? AND COALESCE(size_usdc, 0) > 0",
-                (asset.lower(), int(since_ts))).fetchone()
-            pnl += float(row[0] or 0.0)
-            open_ += float(row[1] or 0.0)
-    return pnl, open_
-
-
-# ------------------------------------------------------------ докупки ----
-
-ADDON_COLUMNS = [
-    "id", "ts", "asset", "start_ts", "slug", "side", "token_id", "level", "entry_ask", "t_left", "ask", "price",
-    "size_usdc", "shares", "fee_usdc", "dry_run", "status", "order_id", "outcome", "pnl_usdc", "settled_ts",
-    "rule", "note",
-]
-
-
-def addon_log(**f) -> int | None:
-    """Записать докупку. None — по этому уровню окна такая уже есть."""
-    if "level" in f and f["level"] is not None:
-        f["level"] = round(float(f["level"]), 2)
-    cols = [c for c in ADDON_COLUMNS if c in f and c != "id"]
-    with _conn() as conn:
-        cur = conn.execute(f"INSERT OR IGNORE INTO late_addons ({', '.join(cols)}) "
-                           f"VALUES ({', '.join('?' for _ in cols)})", [f[c] for c in cols])
-        return cur.lastrowid if cur.rowcount else None
-
-
-def _addon_rows(where: str, args: list) -> list[dict]:
-    with _conn() as conn:
-        rows = conn.execute(f"SELECT {', '.join(ADDON_COLUMNS)} FROM late_addons WHERE {where}", args).fetchall()
-    return [dict(zip(ADDON_COLUMNS, r)) for r in rows]
-
-
-def addons_open(ended_before: int) -> list[dict]:
-    return _addon_rows("outcome IS NULL AND start_ts + 300 < ? ORDER BY start_ts, level DESC", [int(ended_before)])
-
-
-def addon_settle(addon_id: int, outcome: str, pnl_usdc: float) -> bool:
-    with _conn() as conn:
-        cur = conn.execute("UPDATE late_addons SET outcome = ?, pnl_usdc = ?, settled_ts = ? "
-                           "WHERE id = ? AND outcome IS NULL", (outcome, pnl_usdc, int(time.time()), addon_id))
-        return cur.rowcount > 0
-
-
-def addons_since(since_ts: int) -> list[dict]:
-    return _addon_rows("ts >= ? ORDER BY ts, level DESC", [int(since_ts)])
-
-
-def addons_window(asset: str, start_ts: int) -> list[dict]:
-    return _addon_rows("asset = ? AND start_ts = ? ORDER BY level DESC", [asset, int(start_ts)])
-
-
-def addons_export(since_ts: int) -> list[tuple]:
-    with _conn() as conn:
-        return conn.execute(f"SELECT {', '.join(ADDON_COLUMNS)} FROM late_addons WHERE ts >= ? "
-                            "ORDER BY ts, level DESC", (int(since_ts),)).fetchall()
-
-
-# ------------------------------------------------- ⏱15 окна и тест 15m ----
-# Отдельные таблицы: 15m не попадает ни в итоги 5m, ни в банки монет; в дневной стоп — реальные ставки 15m идут.
-
-SPAN15 = 900
-
-
-def w15_upsert(asset: str, start_ts: int, **fields) -> None:
-    bad = set(fields) - _WINDOW_FIELDS
-    if bad:
-        raise ValueError(f"неизвестные поля: {bad}")
-    with _conn() as conn:
-        conn.execute("INSERT OR IGNORE INTO late15_windows (asset, start_ts) VALUES (?, ?)", (asset, int(start_ts)))
-        if fields:
-            cols = sorted(fields)
-            conn.execute(f"UPDATE late15_windows SET {', '.join(f'{c} = ?' for c in cols)} "
-                         "WHERE asset = ? AND start_ts = ?", [fields[c] for c in cols] + [asset, int(start_ts)])
-
-
-def w15_rows(since_ts: int = 0, with_path: bool = False) -> list[dict]:
-    cols = [c for c in WINDOW_COLUMNS if with_path or c != "path"]
-    with _conn() as conn:
-        rows = conn.execute(f"SELECT {', '.join(cols)} FROM late15_windows WHERE start_ts >= ? "
-                            "ORDER BY asset, start_ts", (since_ts,)).fetchall()
-    return [dict(zip(cols, r)) for r in rows]
-
-
-def w15_outcome(asset: str, start_ts: int) -> str | None:
-    with _conn() as conn:
-        row = conn.execute("SELECT outcome FROM late15_windows WHERE asset = ? AND start_ts = ?",
-                           (asset, int(start_ts))).fetchone()
-    return row[0] if row and row[0] else None
-
-
-def w15_unresolved(ended_before: int, since_ts: int, limit: int = 30) -> list[tuple[str, int, str]]:
-    with _conn() as conn:
-        return conn.execute(
-            "SELECT asset, start_ts, slug FROM late15_windows WHERE outcome IS NULL AND slug IS NOT NULL "
-            f"AND start_ts >= ? AND start_ts + {SPAN15} < ? ORDER BY start_ts DESC LIMIT ?",
-            (since_ts, ended_before, limit)).fetchall()
-
-
-def w15_trim(before_ts: int) -> int:
-    with _conn() as conn:
-        return conn.execute("UPDATE late15_windows SET path = NULL WHERE start_ts < ? AND path IS NOT NULL",
-                            (int(before_ts),)).rowcount
-
-
-def w15_export(since_ts: int, until_ts: int | None = None) -> list[tuple]:
-    q = f"SELECT {', '.join(WINDOW_COLUMNS)} FROM late15_windows WHERE start_ts >= ?"
-    args: list = [int(since_ts)]
-    if until_ts is not None:
-        q += " AND start_ts < ?"
-        args.append(int(until_ts))
-    with _conn() as conn:
-        return conn.execute(q + " ORDER BY start_ts, asset", args).fetchall()
-
-
-def w15_first_ts() -> int | None:
-    with _conn() as conn:
-        row = conn.execute("SELECT MIN(start_ts) FROM late15_windows").fetchone()
-    return int(row[0]) if row and row[0] is not None else None
-
-
-def t15_log(**f) -> int | None:
-    cols = [c for c in TRADE_COLUMNS if c in f and c != "id"]
-    with _conn() as conn:
-        cur = conn.execute(f"INSERT OR IGNORE INTO late15_trades ({', '.join(cols)}) "
-                           f"VALUES ({', '.join('?' for _ in cols)})", [f[c] for c in cols])
-        return cur.lastrowid if cur.rowcount else None
-
-
-def t15_exists(asset: str, start_ts: int, dry_run: bool | None = None) -> bool:
-    q = "SELECT 1 FROM late15_trades WHERE asset = ? AND start_ts = ?"
-    args: list = [asset, int(start_ts)]
-    if dry_run is not None:
-        q += " AND dry_run = ?"
-        args.append(int(bool(dry_run)))
-    with _conn() as conn:
-        return conn.execute(q + " LIMIT 1", args).fetchone() is not None
-
-
-def t15_get(asset: str, start_ts: int, dry_run: bool) -> dict | None:
-    with _conn() as conn:
-        row = conn.execute(f"SELECT {', '.join(TRADE_COLUMNS)} FROM late15_trades WHERE asset = ? AND start_ts = ? "
-                           "AND dry_run = ? LIMIT 1", (asset, int(start_ts), int(bool(dry_run)))).fetchone()
-    return dict(zip(TRADE_COLUMNS, row)) if row else None
-
-
-def t15_open(ended_before: int) -> list[dict]:
-    with _conn() as conn:
-        rows = conn.execute(f"SELECT {', '.join(TRADE_COLUMNS)} FROM late15_trades WHERE outcome IS NULL "
-                            f"AND start_ts + {SPAN15} < ? ORDER BY start_ts", (ended_before,)).fetchall()
-    return [dict(zip(TRADE_COLUMNS, r)) for r in rows]
-
-
-def t15_settle(trade_id: int, outcome: str, pnl_usdc: float) -> bool:
-    with _conn() as conn:
-        cur = conn.execute("UPDATE late15_trades SET outcome = ?, pnl_usdc = ?, settled_ts = ? "
-                           "WHERE id = ? AND outcome IS NULL", (outcome, pnl_usdc, int(time.time()), trade_id))
-        return cur.rowcount > 0
-
-
-def t15_since(since_ts: int) -> list[dict]:
-    with _conn() as conn:
-        rows = conn.execute(f"SELECT {', '.join(TRADE_COLUMNS)} FROM late15_trades WHERE ts >= ? ORDER BY ts",
-                            (since_ts,)).fetchall()
-    return [dict(zip(TRADE_COLUMNS, r)) for r in rows]
-
-
-def t15_export(since_ts: int) -> list[tuple]:
-    with _conn() as conn:
-        return conn.execute(f"SELECT {', '.join(TRADE_COLUMNS)} FROM late15_trades WHERE ts >= ? ORDER BY ts",
-                            (since_ts,)).fetchall()
-
-
-def a15_log(**f) -> int | None:
-    """Записать докупку 15m. None — по этому уровню окна такая уже есть."""
-    if "level" in f and f["level"] is not None:
-        f["level"] = round(float(f["level"]), 2)
-    cols = [c for c in ADDON_COLUMNS if c in f and c != "id"]
-    with _conn() as conn:
-        cur = conn.execute(f"INSERT OR IGNORE INTO late15_addons ({', '.join(cols)}) "
-                           f"VALUES ({', '.join('?' for _ in cols)})", [f[c] for c in cols])
-        return cur.lastrowid if cur.rowcount else None
-
-
-def _a15_rows(where: str, args: list) -> list[dict]:
-    with _conn() as conn:
-        rows = conn.execute(f"SELECT {', '.join(ADDON_COLUMNS)} FROM late15_addons WHERE {where}", args).fetchall()
-    return [dict(zip(ADDON_COLUMNS, r)) for r in rows]
-
-
-def a15_open(ended_before: int) -> list[dict]:
-    return _a15_rows(f"outcome IS NULL AND start_ts + {SPAN15} < ? ORDER BY start_ts, level DESC",
-                     [int(ended_before)])
-
-
-def a15_settle(addon_id: int, outcome: str, pnl_usdc: float) -> bool:
-    with _conn() as conn:
-        cur = conn.execute("UPDATE late15_addons SET outcome = ?, pnl_usdc = ?, settled_ts = ? "
-                           "WHERE id = ? AND outcome IS NULL", (outcome, pnl_usdc, int(time.time()), addon_id))
-        return cur.rowcount > 0
-
-
-def a15_since(since_ts: int) -> list[dict]:
-    return _a15_rows("ts >= ? ORDER BY ts, level DESC", [int(since_ts)])
-
-
-def a15_window(asset: str, start_ts: int) -> list[dict]:
-    return _a15_rows("asset = ? AND start_ts = ? ORDER BY level DESC", [asset, int(start_ts)])
-
-
-def a15_export(since_ts: int) -> list[tuple]:
-    with _conn() as conn:
-        return conn.execute(f"SELECT {', '.join(ADDON_COLUMNS)} FROM late15_addons WHERE ts >= ? "
-                            "ORDER BY ts, level DESC", (int(since_ts),)).fetchall()
+def prune(now: float) -> None:
+    """Стереть лишнее: старые отметки сделок и рынки событий, закрытых больше месяца назад (ставки и сигналы не трогаем)."""
+    with tx():
+        run("DELETE FROM recent WHERE ts<?", (int(now) - 2 * config.HOUR,))
+        old = [r["eid"] for r in all_("SELECT eid FROM events WHERE closed>0 AND closed<? AND eid NOT IN (SELECT eid FROM bets WHERE status='open')",
+                                      (int(now) - 30 * config.DAY,))]
+        for eid in old:
+            run("DELETE FROM cum WHERE cond IN (SELECT cond FROM markets WHERE eid=?)", (eid,))
+            run("DELETE FROM markets WHERE eid=? AND cond NOT IN (SELECT cond FROM signals)", (eid,))
