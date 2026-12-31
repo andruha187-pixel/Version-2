@@ -1,1 +1,1 @@
-worker: python -m src.main
+worker: python -u -m src.main

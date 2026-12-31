@@ -3,9 +3,5 @@
 .gitignore
 __pycache__/
 *.pyc
-.venv/
-venv/
-data/*.db
-logs/*.log
+data/
 .DS_Store
-README.md
